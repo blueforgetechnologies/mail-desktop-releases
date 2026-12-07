@@ -1,0 +1,186 @@
+name: Linux channel
+
+# Publishes one checked Blueforge Mail for Linux build (Sam OS, Fedora, any Flatpak desktop)
+# to Mail's signed channel: the OSTree repository on this repository's GitHub Pages that every
+# installed Blueforge Mail for Linux updates itself from.
+#
+# Started by desktop/tools/publish.sh linux in the mail repository, after the "Mail for Sam
+# OS / Linux (build and check)" run of that exact build passed and its
+# Blueforge-Mail-<version>.flatpak became the release linux-v<version> here.
+#
+#   sign    takes what is live now, adds the new version on top, signs it with the Mail
+#           key (environment "linux-channel", main only) and checks the result
+#   deploy  puts it live on GitHub Pages
+#   verify  reads it back from the live address AND through Mail's own forward
+#           (https://helm.blueforgetechnologies.org/mail/desktop/linux/repo/, what installed
+#           copies use) and checks the signature and the commit
+#
+# The live channel is the only copy: each run starts from it, so nothing else has to be
+# kept in step. linux/channel.sh must stay identical to desktop/flatpak/channel.sh in mail.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The Mail version to publish: release linux-v<version> holds Blueforge-Mail-<version>.flatpak"
+        required: true
+
+concurrency:
+  group: linux-channel
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  APP: org.blueforgetechnologies.Mail
+  REF: app/org.blueforgetechnologies.Mail/x86_64/stable
+  KEY_FPR: C0507D5C661311517F73D849FF746E701FBC0DCC
+  PAGES: https://blueforgetechnologies.github.io/mail-desktop-releases
+  FORWARD: https://helm.blueforgetechnologies.org/mail/desktop/linux
+
+jobs:
+  sign:
+    runs-on: ubuntu-24.04
+    environment: linux-channel
+    container: registry.fedoraproject.org/fedora:44
+    timeout-minutes: 30
+    outputs:
+      commit: ${{ steps.channel.outputs.commit }}
+    steps:
+      - name: Tools
+        run: dnf -y -q install flatpak ostree gnupg2 tar git curl findutils coreutils >/dev/null
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the checked build
+        env:
+          V: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version: $V"; exit 1; }
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/linux-v$V"
+          mkdir -p in
+          curl -fsSL --retry 3 -o "in/Blueforge-Mail-$V.flatpak" "$base/Blueforge-Mail-$V.flatpak"
+          curl -fsSL --retry 3 -o in/SHA256SUMS "$base/SHA256SUMS"
+          (cd in && sha256sum -c SHA256SUMS)
+          echo "V=$V" >>"$GITHUB_ENV"
+
+      - name: The Mail signing key
+        env:
+          MAIL_LINUX_CHANNEL_GPG_KEY: ${{ secrets.MAIL_LINUX_CHANNEL_GPG_KEY }}
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          printf '%s\n' "$MAIL_LINUX_CHANNEL_GPG_KEY" | gpg --batch --quiet --import
+          have=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+          [ "$have" = "$KEY_FPR" ] || { echo "the signing key is not the Mail key"; exit 1; }
+          pub=$(gpg --show-keys --with-colons linux/mail-linux-channel.gpg | awk -F: '/^fpr/{print $10; exit}')
+          [ "$pub" = "$KEY_FPR" ] || { echo "linux/mail-linux-channel.gpg is not the Mail key"; exit 1; }
+          echo "GNUPGHOME=$GNUPGHOME" >>"$GITHUB_ENV"
+
+      - name: Start from the live channel
+        run: |
+          set -euo pipefail
+          mkdir -p site/linux
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$PAGES/linux/repo/config")
+          if [ "$code" = "200" ]; then
+            ostree init --mode=archive-z2 --repo=site/linux/repo
+            ostree remote add --repo=site/linux/repo --gpg-import=linux/mail-linux-channel.gpg live "$PAGES/linux/repo/"
+            # Signed by the Mail key or refused: a tampered live channel is never carried on.
+            ostree pull --repo=site/linux/repo --mirror --depth=5 live "$REF"
+            ostree remote delete --repo=site/linux/repo live
+            echo "live channel at $(ostree rev-parse --repo=site/linux/repo "$REF")"
+          elif [ "$code" = "404" ]; then
+            echo "no live channel yet: this is the first version"
+          else
+            echo "the live channel did not answer ($code)"; exit 1
+          fi
+
+      - name: Add the new version and sign
+        id: channel
+        run: |
+          set -euo pipefail
+          bash linux/channel.sh "in/Blueforge-Mail-$V.flatpak" site/linux/repo "$KEY_FPR" "$GNUPGHOME"
+          commit=$(ostree rev-parse --repo=site/linux/repo "$REF")
+          ostree cat --repo=site/linux/repo "$REF" "/files/share/metainfo/$APP.metainfo.xml" \
+            | grep -q "<release version=\"$V\"" || { echo "the build is not Blueforge Mail $V"; exit 1; }
+          # Read back exactly as an installed Blueforge Mail will, before anything goes live.
+          bash linux/readback.sh "new channel" "file://$PWD/site/linux/repo" "$commit"
+          echo "commit=$commit" >>"$GITHUB_OUTPUT"
+
+      - name: The site
+        run: |
+          set -euo pipefail
+          rm -rf site/linux/repo/tmp/* site/linux/repo/state
+          cp linux/mail-linux-channel.gpg site/linux/mail-linux-channel.gpg
+          bash linux/flatpakref.sh "$FORWARD/repo/" linux/mail-linux-channel.gpg >site/linux/Blueforge-Mail.flatpakref
+          cat >site/linux/blueforge-mail.flatpakrepo <<EOF
+          [Flatpak Repo]
+          Title=Blueforge Mail
+          Url=$FORWARD/repo/
+          Homepage=https://helm.blueforgetechnologies.org/mail/
+          Comment=Every inbox in its own window, with alerts for mail that needs you
+          Icon=https://helm.blueforgetechnologies.org/mail/icon-512.png
+          GPGKey=$(base64 -w0 linux/mail-linux-channel.gpg)
+          EOF
+          cat >site/index.html <<'EOF'
+          <!doctype html>
+          <meta charset="utf-8">
+          <title>Blueforge Mail downloads</title>
+          <meta http-equiv="refresh" content="0; url=https://helm.blueforgetechnologies.org/mail/">
+          <a href="https://helm.blueforgetechnologies.org/mail/">Open Blueforge Mail</a>
+          EOF
+          printf '%s\n' "$V" >site/linux/VERSION
+          [ -z "$(find site -type l)" ] || { echo "links in the site"; exit 1; }
+          du -sh site site/linux/repo
+          find site -type f -size +95M -printf 'large file: %p %s\n'
+
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site/
+
+  deploy:
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  verify:
+    needs: [sign, deploy]
+    runs-on: ubuntu-24.04
+    container: registry.fedoraproject.org/fedora:44
+    timeout-minutes: 30
+    steps:
+      - name: Tools
+        run: dnf -y -q install ostree gnupg2 tar git curl coreutils >/dev/null
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read it back, signed, from the live address and through the website
+        env:
+          WANT: ${{ needs.sign.outputs.commit }}
+        run: |
+          set -euo pipefail
+          # The web's caches may hold the last version for a few minutes.
+          bash linux/readback.sh "live address" "$PAGES/linux/repo/" "$WANT" 90
+          bash linux/readback.sh "through the website" "$FORWARD/repo/" "$WANT" 30
+          # Mail's download link for Sam OS forwards to the one-click install file.
+          ref=$(curl -fsSL "$FORWARD")
+          grep -qx "Url=$FORWARD/repo/" <<<"$ref"
+          grep -qx "GPGKey=$(base64 -w0 linux/mail-linux-channel.gpg)" <<<"$ref"
+          [ "$(curl -fsSL "$FORWARD/VERSION")" = "$(curl -fsSL "$PAGES/linux/VERSION")" ]
+          echo "the install file is right, through the website"
